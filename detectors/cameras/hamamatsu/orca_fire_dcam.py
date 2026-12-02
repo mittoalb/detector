@@ -312,7 +312,9 @@ class OrcaFireDCAM(BaseCamera):
     camera_type = "hamamatsu.orca_fire_dcam"
     display_name = "Hamamatsu ORCA Fire (DCAM)"
 
-    NUM_BUFFERS = 10
+    # DMA ring depth. 100 buffers x ~21 MB/frame = ~2.1 GB RAM.
+    # Time slack if Python stalls = 100 x ~30 ms = ~3 s.
+    NUM_BUFFERS = 100
 
     def __init__(self, device_index: int = 0,
                  lib_path: str = DEFAULT_LIB_PATH, **kwargs):
@@ -601,6 +603,14 @@ class OrcaFireDCAM(BaseCamera):
         if self._is_acquiring:
             return
         _dcam_lib.dcambuf_alloc(self._hdcam, self.NUM_BUFFERS)
+        # In-order read state: DCAM resets nFrameCount to 0 at
+        # dcamcap_start, so our logical cursor and pending-slot queue
+        # must reset too. _pending_slots holds ring-slot indices we've
+        # polled transferinfo for but not yet locked/returned -- lets
+        # us drain a stall backlog without re-waiting per frame.
+        self._frames_consumed = 0
+        self._pending_slots = []
+        self._ring_overrun_frames = 0
         err = _dcam_lib.dcamcap_start(self._hdcam, DCAMCAP_START_SEQUENCE)
         if err < 0:
             raise RuntimeError(f"dcamcap_start failed: 0x{err & 0xFFFFFFFF:08X}")
@@ -617,25 +627,99 @@ class OrcaFireDCAM(BaseCamera):
         if not self._is_acquiring:
             raise RuntimeError("Acquisition not running")
 
-        if self._hwait:
-            ws = DCAMWAIT_START()
-            ws.size = ctypes.sizeof(DCAMWAIT_START)
-            ws.eventmask = DCAMWAIT_CAPEVENT_FRAMEREADY
-            ws.timeout = timeout_ms
-            err = _dcam_lib.dcamwait_start(self._hwait, ctypes.byref(ws))
-            if err < 0:
-                raise RuntimeError(f"dcamwait_start failed: 0x{err & 0xFFFFFFFF:08X}")
+        # In-order ring drain with pending-slot queue.
+        #
+        # DCAM semantics:
+        #   - nFrameCount: monotonic count since dcamcap_start.
+        #   - nNewestFrameIndex: ring slot of the most recent frame.
+        #   - DCAM fills slots in strict ring order; the K newest
+        #     frames occupy (newest - K + 1 .. newest) % NUM_BUFFERS
+        #     in the order they were written.
+        #   - iFrame in dcambuf_lockframe is a RING SLOT, not a
+        #     logical counter.
+        #
+        # Strategy: if we have pending slots queued from a previous
+        # transferinfo, return the oldest without re-waiting. Else
+        # wait for a FRAMEREADY event, then poll transferinfo until
+        # nFrameCount actually advances (the event itself may fire
+        # stale on the first call after start_acquisition; the
+        # authoritative signal is nFrameCount increasing). Enqueue
+        # all new frame slots in logical order and return the oldest.
 
-        info = DCAMCAP_TRANSFERINFO()
-        info.size = ctypes.sizeof(DCAMCAP_TRANSFERINFO)
-        _dcam_lib.dcamcap_transferinfo(self._hdcam, ctypes.byref(info))
+        if not self._pending_slots:
+            info = DCAMCAP_TRANSFERINFO()
+            info.size = ctypes.sizeof(DCAMCAP_TRANSFERINFO)
 
+            # Start the wait for the first new frame.
+            if self._hwait:
+                ws = DCAMWAIT_START()
+                ws.size = ctypes.sizeof(DCAMWAIT_START)
+                ws.eventmask = DCAMWAIT_CAPEVENT_FRAMEREADY
+                ws.timeout = timeout_ms
+                err = _dcam_lib.dcamwait_start(self._hwait, ctypes.byref(ws))
+                if err < 0:
+                    raise RuntimeError(f"dcamwait_start failed: 0x{err & 0xFFFFFFFF:08X}")
+
+            # Poll transferinfo until nFrameCount actually advances
+            # past our cursor. dcamwait_start can return on a stale
+            # event (a leftover FRAMEREADY from a previous burst, or
+            # a race where the event signals before nFrameCount is
+            # updated), so we don't trust it alone. The authoritative
+            # check is nFrameCount - _frames_consumed > 0.
+            poll_deadline = time.time() + (timeout_ms / 1000.0)
+            while True:
+                _dcam_lib.dcamcap_transferinfo(self._hdcam, ctypes.byref(info))
+                new_frames = int(info.nFrameCount) - self._frames_consumed
+                if new_frames > 0:
+                    break
+                if time.time() >= poll_deadline:
+                    raise RuntimeError(
+                        f"acquire_frame timeout: nFrameCount={int(info.nFrameCount)} "
+                        f"consumed={self._frames_consumed} after {timeout_ms}ms")
+                time.sleep(0.002)   # 2 ms poll interval
+
+            total_produced = int(info.nFrameCount)
+            newest_slot = int(info.nNewestFrameIndex)
+
+            # Ring overrun: DMA produced more than NUM_BUFFERS frames
+            # since our last read, so the oldest ones have been
+            # overwritten. Skip past them.
+            if new_frames > self.NUM_BUFFERS:
+                lost = new_frames - self.NUM_BUFFERS
+                self._ring_overrun_frames += lost
+                logger.warning(
+                    "DMA ring overrun: lost %d frames (cum %d). "
+                    "consumed=%d produced=%d ring=%d",
+                    lost, self._ring_overrun_frames,
+                    self._frames_consumed, total_produced, self.NUM_BUFFERS)
+                self._frames_consumed += lost
+                new_frames = self.NUM_BUFFERS
+
+            # Enqueue slot indices for the new frames, oldest first.
+            for i in range(new_frames):
+                slot = (newest_slot - new_frames + 1 + i) % self.NUM_BUFFERS
+                self._pending_slots.append(slot)
+
+        # Serve the oldest pending slot.
+        slot = self._pending_slots.pop(0)
         frame = DCAMBUF_FRAME()
         frame.size = ctypes.sizeof(DCAMBUF_FRAME)
-        frame.iFrame = info.nNewestFrameIndex
+        frame.iFrame = slot
         err = _dcam_lib.dcambuf_lockframe(self._hdcam, ctypes.byref(frame))
         if err < 0:
             raise RuntimeError(f"dcambuf_lockframe failed: 0x{err & 0xFFFFFFFF:08X}")
+        self._frames_consumed += 1
+
+        # Camera-side per-frame hardware metadata. Pure instrumentation;
+        # hdf5_plugin writes these as /defaults/Camera* so drops/dups
+        # show up as gaps/step=0 in CameraFrameStamp (invisible in
+        # NDArrayUniqueId which is always 1..N by construction).
+        self._last_frame_meta = {
+            "camera_framestamp": int(frame.framestamp),
+            "camera_camerastamp": int(frame.camerastamp),
+            "camera_timestamp_sec": int(frame.timestamp_sec),
+            "camera_timestamp_usec": int(frame.timestamp_usec),
+        }
 
         if frame.type == DCAM_PIXELTYPE_MONO16:
             nbytes = frame.rowbytes * frame.height

@@ -128,6 +128,34 @@ class CamPlugin(PVGroup):
                             enum_strings=["Projection", "FlatField",
                                            "DarkField"])
 
+    # Live-view master switch. When "Disable", skips BOTH per-frame
+    # live-view sinks in the acquire loop:
+    #   - the CA ArrayData push (flatten + serialize, ~21 MB per
+    #     publish on a 4432x2368 uint16, throttled to 5 Hz)
+    #   - every registered display callback (PVA NTNDArray server
+    #     via register_display_frame_callback, ~21 MB per frame
+    #     at camera rate, throttled internally by the server to
+    #     30 Hz by default)
+    # Together these contend with the acquire thread's DMA pulls
+    # under the GIL -- disabling returns that capacity to acquire.
+    # HDF5 writes, PV counters and tomoscan-facing state are
+    # unaffected. Default "Enable" preserves existing behaviour;
+    # tomoscan or a mosaic driver can put "Disable" before StartScan
+    # and "Enable" after end_scan.
+    LiveViewEnable = pvproperty(value="Enable", dtype=ChannelType.ENUM,
+                                 enum_strings=["Disable", "Enable"])
+
+    # Display flips. Apply only to the frame passed into the live-view
+    # path (CA ArrayData and PVA NTNDArray display callbacks). Files on
+    # disk (HDF5/TIFF) stay as-sensor, so reconstruction always sees
+    # canonical orientation regardless of how the user has flipped the
+    # live view for their visual convenience. See the display-frame
+    # construction in the acquire loop.
+    FlipVertical = pvproperty(value="No", dtype=ChannelType.ENUM,
+                               enum_strings=["No", "Yes"])
+    FlipHorizontal = pvproperty(value="No", dtype=ChannelType.ENUM,
+                                 enum_strings=["No", "Yes"])
+
     # NDArray output — max_length caps the CA payload; sized for the
     # largest sensor we currently support (Oryx 31 MP = 6464×4852).
     ArrayData = pvproperty(value=np.zeros(1, dtype=np.uint16),
@@ -148,6 +176,12 @@ class CamPlugin(PVGroup):
         self._acq_thread = None
         self._frame_counter = 0
         self._frame_callbacks = []
+        # Display callbacks fire on every frame (same cadence as
+        # _frame_callbacks) but are intended for live-view consumers
+        # (PVA NTNDArray server, GUI preview) rather than data sinks.
+        # They are gated by LiveViewEnable so a scan can suppress the
+        # per-frame visualization cost without affecting HDF5 writes.
+        self._display_frame_callbacks = []
         self._end_callbacks = []
         self._software_trigger_event = threading.Event()
         self._async_loop = None
@@ -231,6 +265,16 @@ class CamPlugin(PVGroup):
 
     def register_frame_callback(self, callback) -> None:
         self._frame_callbacks.append(callback)
+
+    def register_display_frame_callback(self, callback) -> None:
+        """Register a per-frame display callback (live-view path).
+
+        Fires on every frame alongside register_frame_callback, but
+        gated on LiveViewEnable so a scan can turn off the per-frame
+        visualization cost (PVA serialize etc.) without affecting
+        HDF5 writes. Callback signature: cb(frame, metadata).
+        """
+        self._display_frame_callbacks.append(callback)
 
     def register_end_callback(self, callback) -> None:
         """Register a callback called when acquisition stops (any reason)."""
@@ -635,9 +679,47 @@ class CamPlugin(PVGroup):
                     "frame_type": frame_type,
                     "hdf5_location": hdf5_location,   # may be None
                 }
-                # Update counters every frame (small, cheap)
-                self._publish(self.NumImagesCounter_RBV, self._frame_counter)
-                self._publish(self.ArrayCounter_RBV, self._frame_counter)
+                # Fold in camera-side per-frame hardware metadata if the
+                # driver exposes it (currently: Hamamatsu DCAM via
+                # orca_fire_dcam._last_frame_meta). Absent for drivers
+                # that don't populate it -- the HDF5 plugin tolerates
+                # missing keys.
+                cam_meta = getattr(self._camera, "_last_frame_meta", None)
+                if cam_meta:
+                    metadata.update(cam_meta)
+                # Coalesce counter PV publishes. Publishing on every frame
+                # at 29+ Hz puts two CA packets per frame on the caproto
+                # async loop, which runs on the same GIL as the acquire
+                # thread. Any CA subscriber (GUI, archiver, tomoscan
+                # monitor) that does blocking work on an update briefly
+                # backs up the loop and stalls the acquire thread, costing
+                # frames at the DMA ring.
+                #
+                # Publish:
+                #   - on every one of the first 10 frames (so small bursts
+                #     like 10-frame darks / 20-frame flats still get full
+                #     per-frame counter advance)
+                #   - on every 10th frame otherwise (~2.9 Hz at 29 Hz ->
+                #     plenty for a GUI, invisible to tomoscan which waits
+                #     on CamAcquireBusy, not this counter, for scan-done)
+                #   - on the last frame of a sized burst (so the final
+                #     counter value always lands before CamAcquireBusy
+                #     drops to 0)
+                #
+                # Note the 19BM tomoscan stall watchdog in
+                # tomoscan_19bm.wait_camera_done fires on
+                # ``50 x frame_time`` of no counter advance, which is ~1.9 s
+                # at 29 Hz. Every-10 publishing gives ~340 ms per update, so
+                # the watchdog has ~5 publish cycles of headroom before
+                # firing on a real stall. Comfortable margin.
+                publish_now = (
+                    self._frame_counter <= 10
+                    or self._frame_counter % 10 == 0
+                    or (target > 0 and self._frame_counter >= target)
+                )
+                if publish_now:
+                    self._publish(self.NumImagesCounter_RBV, self._frame_counter)
+                    self._publish(self.ArrayCounter_RBV, self._frame_counter)
                 # Size PVs only on shape change
                 if (frame.shape[1] != self.ArraySize0_RBV._data["value"] or
                         frame.shape[0] != self.ArraySize1_RBV._data["value"]):
@@ -647,15 +729,59 @@ class CamPlugin(PVGroup):
                     self._publish(self.ArraySizeY_RBV, frame.shape[0])
                 # CA ArrayData throttled — full-rate live view via PVA.
                 # 10M-element CA writes can't keep up with sensor rate.
+                # Also gated on LiveViewEnable so a scan can turn off the
+                # per-frame flatten+serialize entirely (~105 MB/s saved
+                # on 4432x2368 uint16 at the 5 Hz throttle). Reading the
+                # enum string every frame is a cheap dict lookup.
+                try:
+                    live_enabled = str(self.LiveViewEnable.value) != "Disable"
+                except Exception:
+                    live_enabled = True
+                # Build the display frame lazily: if any flip is active,
+                # materialize a flipped copy ONCE and share it between
+                # the CA ArrayData publish and the PVA display callbacks
+                # (so a flipped frame isn't flipped twice, and we only
+                # pay the memcpy once per frame regardless of how many
+                # live-view sinks are subscribed). When no flip is
+                # active, display_frame is the raw frame (zero copy).
+                # Files on disk still get the raw frame via
+                # _frame_callbacks below, so HDF5/TIFF stay as-sensor.
+                display_frame = frame
+                if live_enabled:
+                    try:
+                        v = str(self.FlipVertical.value) == "Yes"
+                        h = str(self.FlipHorizontal.value) == "Yes"
+                    except Exception:
+                        v = h = False
+                    if v and h:
+                        display_frame = frame[::-1, ::-1].copy()
+                    elif v:
+                        display_frame = frame[::-1, :].copy()
+                    elif h:
+                        display_frame = frame[:, ::-1].copy()
                 now = time.time()
-                if (self._array_data_max_fps <= 0 or
-                        now - self._array_data_last_t >=
-                        1.0 / self._array_data_max_fps):
+                if (live_enabled and
+                        (self._array_data_max_fps <= 0 or
+                         now - self._array_data_last_t >=
+                         1.0 / self._array_data_max_fps)):
                     self._array_data_last_t = now
                     try:
-                        self._publish(self.ArrayData, frame.flatten())
+                        self._publish(self.ArrayData, display_frame.flatten())
                     except Exception:
                         pass
+                # Fire per-frame display callbacks (PVA NTNDArray server,
+                # any GUI preview). Same gate as the CA ArrayData publish
+                # -- when LiveViewEnable is Disable, the whole live-view
+                # path is off. The PVA server has its own internal
+                # throttle (default 30 Hz in NTNDArrayServer) so this
+                # isn't rate-limited here; it fires on every frame when
+                # enabled. display_frame honors FlipVertical/FlipHorizontal.
+                if live_enabled and self._display_frame_callbacks:
+                    for cb in self._display_frame_callbacks:
+                        try:
+                            cb(display_frame, metadata)
+                        except Exception as exc:
+                            logger.error("Display callback error: %s", exc)
 
                 for cb in self._frame_callbacks:
                     try:

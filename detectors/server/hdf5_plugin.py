@@ -186,6 +186,16 @@ class HDF5Plugin(PVGroup):
         # flats / darks (by HDF5FrameLocation).
         self._unique_ids: list = []
         self._frame_locations: list = []
+        # Per-frame camera-side hardware metadata (populated by drivers
+        # that expose it, currently Hamamatsu DCAM; stays empty for
+        # drivers that don't). Written to /defaults/Camera* at file
+        # close. A gap in CameraFrameStamp means the sensor itself
+        # produced a frame the pipeline never saw -- distinct from
+        # NDArrayUniqueId which just counts writes.
+        self._cam_framestamps: list = []
+        self._cam_camerastamps: list = []
+        self._cam_ts_sec: list = []
+        self._cam_ts_usec: list = []
         # Flush every N frames (set to ~1s worth at expected fps)
         self._flush_every = 100
         # Background HDF5 writer: queue + thread keep acquisition non-blocking
@@ -341,7 +351,16 @@ class HDF5Plugin(PVGroup):
         # is the fallback if the location PV hasn't primed yet.
         frame_type = metadata.get("frame_type", "Projection") if metadata else "Projection"
         hdf5_location = metadata.get("hdf5_location") if metadata else None
-        item = (frame_type, hdf5_location, np.ascontiguousarray(frame))
+        # Carry camera-side per-frame hardware metadata through the queue
+        # so the writer can store it alongside each frame. Empty dict is
+        # fine; the writer tolerates both 3- and 4-tuple items.
+        cam_meta = {}
+        if metadata:
+            for k in ("camera_framestamp", "camera_camerastamp",
+                      "camera_timestamp_sec", "camera_timestamp_usec"):
+                if k in metadata:
+                    cam_meta[k] = metadata[k]
+        item = (frame_type, hdf5_location, np.ascontiguousarray(frame), cam_meta)
         # Camera-side counter: increments on every received frame, regardless
         # of whether the writer ultimately accepts or drops it. Together with
         # NumCaptured_RBV this exposes the receive-vs-write gap.
@@ -390,7 +409,15 @@ class HDF5Plugin(PVGroup):
                     continue
                 try:
                     num_capture = int(self.NumCapture.value)
-                    frame_type, hdf5_location, frame = item
+                    # Back-compat unpack: older items are 3-tuples, newer
+                    # items carry a 4th cam_meta dict with per-frame
+                    # hardware-side metadata when the camera driver
+                    # exposes it (currently Hamamatsu DCAM).
+                    if len(item) == 4:
+                        frame_type, hdf5_location, frame, cam_meta = item
+                    else:
+                        frame_type, hdf5_location, frame = item
+                        cam_meta = {}
 
                     # Route: hdf5_location (from $(TS)HDF5Location cached
                     # in cam_plugin) wins; frame_type is the fallback.
@@ -415,6 +442,20 @@ class HDF5Plugin(PVGroup):
                     self._frames_captured += 1
                     self._unique_ids.append(self._frames_captured)
                     self._frame_locations.append(path.encode("ascii"))
+                    # Camera-reported per-frame IDs/timestamps when the
+                    # driver supplies them. A non-+1 step in
+                    # camera_framestamp within a burst means the sensor
+                    # produced a frame the pipeline never saw --
+                    # distinct from _unique_ids which just counts writes.
+                    if cam_meta:
+                        self._cam_framestamps.append(
+                            cam_meta.get("camera_framestamp", -1))
+                        self._cam_camerastamps.append(
+                            cam_meta.get("camera_camerastamp", -1))
+                        self._cam_ts_sec.append(
+                            cam_meta.get("camera_timestamp_sec", 0))
+                        self._cam_ts_usec.append(
+                            cam_meta.get("camera_timestamp_usec", 0))
 
                     if self._frames_captured % self._flush_every == 0:
                         self._h5_file.flush()
@@ -519,6 +560,10 @@ class HDF5Plugin(PVGroup):
                 self._dataset_counts = {}
                 self._unique_ids = []
                 self._frame_locations = []
+                self._cam_framestamps = []
+                self._cam_camerastamps = []
+                self._cam_ts_sec = []
+                self._cam_ts_usec = []
                 self._write_queue = None
                 self._write_thread = None
                 self._frames_captured = 0
@@ -664,6 +709,27 @@ class HDF5Plugin(PVGroup):
                                                   dtype=f"|S{max_len}")
                             h5file.create_dataset(
                                 "/defaults/HDF5FrameLocation", data=loc_arr)
+                        # Camera-side per-frame IDs/timestamps when
+                        # available. A non-+1 step in CameraFrameStamp
+                        # within a burst is a real sensor-to-server
+                        # drop, something NDArrayUniqueId (writer-side
+                        # counter, always +1) can't show.
+                        if self._cam_framestamps and "/defaults/CameraFrameStamp" not in h5file:
+                            h5file.create_dataset(
+                                "/defaults/CameraFrameStamp",
+                                data=np.asarray(self._cam_framestamps, dtype=np.int32))
+                        if self._cam_camerastamps and "/defaults/CameraCameraStamp" not in h5file:
+                            h5file.create_dataset(
+                                "/defaults/CameraCameraStamp",
+                                data=np.asarray(self._cam_camerastamps, dtype=np.int32))
+                        if self._cam_ts_sec and "/defaults/CameraTimeStampSec" not in h5file:
+                            h5file.create_dataset(
+                                "/defaults/CameraTimeStampSec",
+                                data=np.asarray(self._cam_ts_sec, dtype=np.int32))
+                        if self._cam_ts_usec and "/defaults/CameraTimeStampUsec" not in h5file:
+                            h5file.create_dataset(
+                                "/defaults/CameraTimeStampUsec",
+                                data=np.asarray(self._cam_ts_usec, dtype=np.int32))
                     except Exception:
                         logger.exception(
                             "Failed to write /defaults index datasets")
